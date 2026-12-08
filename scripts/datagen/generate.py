@@ -264,6 +264,60 @@ def _on_episode_done(
     return next_episode_idx, current_recorded_demo_count, start_record_state, False, successes
 
 
+class _DartNoise:
+    """DART-style noise injection (Laskey et al., 2017) for recovery demonstrations.
+
+    The robot executes the state machine's action plus a piecewise-constant joint
+    offset, so the hand drifts ~1 cm off the scripted path; the recorder stores
+    the clean action. The state machine computes each action from the current
+    joint state, so every recorded label is the expert's correction from the
+    perturbed state. Off unless DART_SIGMA is set:
+
+    DART_SIGMA   std of the offset per arm joint, rad (e.g. 0.03)
+    DART_PHASES  state-machine phases with noise, comma separated (default 0,1,3,4)
+    DART_P       probability that a segment is noisy (default 0.5)
+    DART_SEG     segment length in steps; a new offset is drawn per segment (default 40)
+    """
+
+    def __init__(self, env, sigma, phases, p, seg, arm_dim=7):
+        self.sigma, self.phases, self.p, self.seg, self.arm_dim = sigma, phases, p, seg, arm_dim
+        self.am = env.action_manager
+        self.offset = torch.zeros(env.num_envs, arm_dim, device=env.device)
+        self.count = 0
+        self.phase = -1
+        print(f"[DART] sigma={sigma} phases={sorted(phases)} p={p} seg={seg}", flush=True)
+
+    @classmethod
+    def from_env_vars(cls, env):
+        sigma = float(os.environ.get("DART_SIGMA", "0") or 0)
+        if sigma <= 0:
+            return None
+        phases = {int(x) for x in os.environ.get("DART_PHASES", "0,1,3,4").split(",") if x.strip()}
+        return cls(env, sigma, phases, float(os.environ.get("DART_P", "0.5")), int(os.environ.get("DART_SEG", "40")))
+
+    def step(self, env, sm, clean):
+        phase = getattr(sm, "_event", -1)
+        if phase != self.phase or self.count % self.seg == 0:
+            self.phase, self.count = phase, 0
+            active = (torch.rand(env.num_envs, 1, device=env.device) < self.p).float()
+            self.offset = active * self.sigma * torch.randn(env.num_envs, self.arm_dim, device=env.device)
+        self.count += 1
+        noisy = clean.clone()
+        if phase in self.phases:
+            noisy[:, : self.arm_dim] += self.offset
+        orig = self.am.process_action
+
+        def process_then_relabel(action):
+            orig(action)  # the action terms keep the noisy command the robot executes
+            self.am._action[:] = clean  # the recorder reads action_manager.action next
+
+        self.am.process_action = process_then_relabel
+        try:
+            env.step(noisy)
+        finally:
+            self.am.process_action = orig
+
+
 def main():
     """Run a state machine in a LeIsaac manipulation environment."""
     task_name = args_cli.task
@@ -294,6 +348,10 @@ def main():
 
     if args_cli.record:
         _replace_recorder_manager(env, env_cfg, args_cli)
+
+    dart = _DartNoise.from_env_vars(env)
+    sm_log = os.environ.get("SM_LOG")  # optional per-episode success + start positions (cup stacking)
+    start_pos = None
 
     rate_limiter = RateLimiter(args_cli.step_hz)
 
@@ -354,6 +412,11 @@ def main():
                         current_recorded_demo_count,
                         start_record_state,
                     )
+                    if sm_log and start_pos is not None:
+                        with open(sm_log, "a") as f:
+                            for i, success in enumerate(successes):
+                                f.write(",".join([str(int(bool(success)))] + [f"{v:.4f}" for v in start_pos[i]]) + "\n")
+                        start_pos = None
                     for success in successes:
                         if success:
                             print(f"\033[92m[Data Usage]{cnt}/{len(episodes)} success.\033[0m")
@@ -369,9 +432,18 @@ def main():
                             print("Start Recording!!!")
                         start_record_state = True
 
+                    if sm_log and start_pos is None:
+                        # SM_LOG: one row per episode = success, blue x y, pink x y (env-local, m)
+                        o = env.scene.env_origins
+                        b = env.scene["blue_cup"].data.root_pos_w - o
+                        p = env.scene["pink_cup"].data.root_pos_w - o
+                        start_pos = torch.cat([b[:, :2], p[:, :2]], dim=1).tolist()
                     sm.pre_step(env)
                     actions = sm.get_action(env)
-                    env.step(actions)
+                    if dart is not None:
+                        dart.step(env, sm, actions)
+                    else:
+                        env.step(actions)
                     sm.advance()
 
                     if fall_check_object_names and _any_object_fell(
