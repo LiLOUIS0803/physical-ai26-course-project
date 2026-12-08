@@ -1,0 +1,137 @@
+# Cup Stacking: how to reproduce our results
+
+This branch (`cup-stacking`) holds everything behind our Cup Stacking submission.
+The submission checkpoint is **act_r4 with temporal ensembling**, on Hugging Face as
+[`LunLi/act_cup_stacking_r4`](https://huggingface.co/LunLi/act_cup_stacking_r4).
+
+| What | Where |
+|---|---|
+| Submission checkpoint (TE in the root, `h20/config.json` = re-plan every 20 steps) | [LunLi/act_cup_stacking_r4](https://huggingface.co/LunLi/act_cup_stacking_r4) |
+| Baseline before round 4 | [LunLi/act_cup_stacking_r3s](https://huggingface.co/LunLi/act_cup_stacking_r3s) |
+| Round 3 data, 284 episodes | [LunLi/cup_stacking_r3](https://huggingface.co/datasets/LunLi/cup_stacking_r3) |
+| Round 4 targeted data (pink cup far +x), 114 episodes | [LunLi/cup_stacking_r4far](https://huggingface.co/datasets/LunLi/cup_stacking_r4far) |
+| Round 4 training set = r3 + r4far, 398 episodes | [LunLi/cup_stacking_r4](https://huggingface.co/datasets/LunLi/cup_stacking_r4) |
+| Our rollout logs (one jsonl per run) | `results/rollout/` |
+| State-machine reach probe (±20 cm) | `results/reach/` |
+
+Everything needs an NVIDIA GPU that runs Isaac Sim 5.1 (we used an RTX 4090; 8 GB cards are too small).
+Install as in the course README, then run all commands from the repository root.
+
+## 1. Verify the headline number (about 15 minutes per seed)
+
+```bash
+hf download LunLi/act_cup_stacking_r4 --local-dir outputs/hf/act_r4
+source scripts/sim_env.sh
+python scripts/rollout.py --task=eval/cup_stacking_eval.py --policy_type=lerobot-act \
+  --policy_checkpoint_path=outputs/hf/act_r4 --device=cuda --enable_cameras --headless \
+  --eval_rounds=50 --seed=42
+```
+
+Expected: `Final success rate: 1.000 [50/50]`. We got 50/50 on seeds 1, 2, 3, 4, 5, 6, 7 and 42.
+Simulation is not bit-exact across GPUs and drivers, so one or two episodes may differ.
+
+To run the re-plan-every-20-steps mode, copy `outputs/hf/act_r4/h20/config.json` over
+`outputs/hf/act_r4/config.json` (we got 49, 50 and 48 of 50 on seeds 1, 2 and 42).
+
+Summarise every run in `outputs/rollout/` (add `--checkpoint act_r4` to filter):
+
+```bash
+python scripts/analysis/summarize_rollouts.py
+```
+
+## 2. Stress tests: inside and beyond the data's coverage
+
+The three files in `eval/` copy `eval/cup_stacking_eval.py` and change only the sampling ranges.
+
+| File | Change from the public eval | Our result, act_r4 TE, seed 42 |
+|---|---|---|
+| `cup_stacking_stress_pos.py` | cups ±15 cm (public ±10, training ±12) | 47/50 |
+| `cup_stacking_stress_pos20.py` | cups ±20 cm, run 100 episodes | 40/100 |
+| `cup_stacking_stress_light.py` | intensity 1000–11000, 2000–8000 K | 50/50 |
+
+```bash
+python scripts/rollout.py --task=eval/cup_stacking_stress_pos20.py --policy_type=lerobot-act \
+  --policy_checkpoint_path=outputs/hf/act_r4 --device=cuda --enable_cameras --headless \
+  --eval_rounds=100 --seed=42
+python scripts/analysis/stress_bands.py outputs/rollout/<the new file>.jsonl
+```
+
+`stress_bands.py` groups episodes by the larger cup offset and lists every failure.
+
+The scripted expert's ceiling over the same ±20 cm range (no recording, about 40 minutes):
+
+```bash
+CS_RANGE=0.20 SM_LOG=reach.csv python scripts/datagen/generate.py --task HCIS-CupStacking-SingleArm-v0 \
+  --num_envs 1 --num_demos 200 --device cuda --enable_cameras --headless --seed 51
+python scripts/analysis/reach_bands.py reach.csv
+```
+
+## 3. Rebuild the data and the checkpoint from scratch (about a day on one RTX 4090)
+
+The state machine must run with `--num_envs 1`: its phases end when the hand converges, and the
+timeline is shared by all environments.
+
+```bash
+source scripts/sim_env.sh
+# Round 3 data: 300 attempts, 284 kept. Cups +-12 cm, light 2000-8500 / 2800-6800 K (task cfg).
+python scripts/datagen/generate.py --task HCIS-CupStacking-SingleArm-v0 --num_envs 1 --num_demos 300 \
+  --device cuda --enable_cameras --headless --record --use_lerobot_recorder \
+  --lerobot_dataset_repo_id LunLi/cup_stacking_r3 --seed 12
+# Round 4 targeted data: pink cup x offset limited to +5..+12 cm.
+CS_PINK_X=0.05,0.12 python scripts/datagen/generate.py --task HCIS-CupStacking-SingleArm-v0 --num_envs 1 \
+  --num_demos 120 --device cuda --enable_cameras --headless --record --use_lerobot_recorder \
+  --lerobot_dataset_repo_id LunLi/cup_stacking_r4far --seed 21
+```
+
+Merge r3 and r4far into r4 (training venv):
+
+```python
+from pathlib import Path
+from lerobot.datasets.aggregate import aggregate_datasets
+aggregate_datasets(["LunLi/cup_stacking_r3", "LunLi/cup_stacking_r4far"], "LunLi/cup_stacking_r4",
+                   roots=[Path("datasets/LunLi/cup_stacking_r3"), Path("datasets/LunLi/cup_stacking_r4far")],
+                   aggr_root=Path("datasets/LunLi/cup_stacking_r4"))
+```
+
+Coverage check against our specs (`my_specs/`):
+
+```bash
+uv run python scripts/store.py ingest --dataset datasets/LunLi/cup_stacking_r4
+uv run python scripts/store.py verify --store stores/cup_stacking_r4 --spec my_specs/object_pose.ttl my_specs/image_augmentation.ttl
+```
+
+Training: three stages, batch 32. Stages 2 and 3 use `scripts/train_stale_aug.py`, which wraps
+`lerobot-train` and replaces the images of the first 3 frames of an episode, with probability 0.05,
+by images from another episode (see the next section for why).
+
+```bash
+source .venv/bin/activate
+lerobot-train --dataset.repo_id=LunLi/cup_stacking_r3 --dataset.root=datasets/LunLi/cup_stacking_r3 \
+  --policy.type=act --policy.device=cuda --policy.chunk_size=100 --policy.n_action_steps=100 \
+  --policy.push_to_hub=false --batch_size=32 --num_workers=8 --steps=50000 --save_freq=10000 \
+  --output_dir=outputs/train/act_r3 --job_name=act_r3
+STALE_P=0.05 STALE_FRAMES=3 python scripts/train_stale_aug.py \
+  --policy.path=outputs/train/act_r3/checkpoints/last/pretrained_model \
+  --dataset.repo_id=LunLi/cup_stacking_r3 --dataset.root=datasets/LunLi/cup_stacking_r3 \
+  --policy.push_to_hub=false --batch_size=32 --num_workers=8 --steps=20000 --save_freq=10000 \
+  --output_dir=outputs/train/act_r3s --job_name=act_r3s
+STALE_P=0.05 STALE_FRAMES=3 python scripts/train_stale_aug.py \
+  --policy.path=outputs/train/act_r3s/checkpoints/last/pretrained_model \
+  --dataset.repo_id=LunLi/cup_stacking_r4 --dataset.root=datasets/LunLi/cup_stacking_r4 \
+  --policy.push_to_hub=false --batch_size=32 --num_workers=8 --steps=20000 --save_freq=10000 \
+  --output_dir=outputs/train/act_r4 --job_name=act_r4
+```
+
+For temporal ensembling, copy `checkpoints/last/pretrained_model` and set `"n_action_steps": 1` and
+`"temporal_ensemble_coeff": 0.01` in its `config.json`.
+
+## 4. What changed in the code, and why
+
+| File | Change | Why |
+|---|---|---|
+| `packages/simulator/.../state_machine/cup_stacking.py` | Phases end when the hand is within a tolerance of its target (with a minimum and a maximum length); a separate open-in-place phase; release height computed from the measured grasp offset; success check matches the graded one (±2 cm, 8–10 cm above) | Fixed-length phases left the arm still for 40–60 frames before the gripper closed, so the policy could not tell when to close and hovered (round 2: 1/50). The shipped release pressed the cup into the stack and it slid off. |
+| `packages/simulator/.../cup_stacking_env_cfg.py` | Cup positions centred as in the eval file; cups ±12 cm and light 2000–8500 / 2800–6800 K, i.e. the eval ranges plus a margin; env vars `CS_RANGE` and `CS_PINK_X` | Cover the public eval ranges with a margin; targeted collection for round 4 and the reach probe. |
+| `scripts/train_stale_aug.py` | Stale-frame augmentation | `scripts/rollout.py` hands the policy the previous episode's last camera frame for the first 2 steps after a reset. Trained on clean frames, act_r3 acted on that stale image and closed early: 14/50; 43/50 when we skipped those frames. Augmenting instead of changing the rollout keeps the official evaluation untouched: act_r3s 47/50. |
+| `scripts/datagen/generate.py` | `DART_SIGMA` (noise-injected demonstrations with clean labels, Laskey et al. 2017) and `SM_LOG` (per-episode csv of cup positions and success) | DART ablation (act_r5, not submitted); reach probe. |
+| `eval/cup_stacking_stress_*.py` | Stress-test eval files | Within vs beyond coverage, report section 6.3. |
+| `scripts/analysis/*.py` | Summaries by seed, by offset band and by lighting band, with Wilson 95% intervals | Numbers in the report. |
