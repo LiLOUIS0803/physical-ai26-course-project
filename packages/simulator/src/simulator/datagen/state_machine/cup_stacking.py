@@ -42,13 +42,21 @@ _IK_DLS_LAMBDA = 0.01
 _HOVER_Z_OFFSET = 0.15
 _GRASP_Z_OFFSET = 0.08
 _LIFT_Z_OFFSET = 0.25
-_RELEASE_Z_OFFSET = 0.09
+_HOVER_RAMP_STEPS = 100  # phase 0 moves its target from the start pose to the hover pose over this many steps
+_RELEASE_Z_OFFSET = 0.09  # shipped hand target above the pink cup; no longer used
+# Blue cup root above the pink cup root when released: inside the graded 8-10 cm window
+# and just above the fully nested height (~0.092 m), so the hand does not press the stack.
+_RELEASE_CUP_DZ = 0.095
 _GRIPPER_DOWN_ROLL_W = math.pi
 _GRIPPER_DOWN_PITCH_W = 0.0
 _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
 
-_SUCCESS_X_RANGE = (-0.05, 0.05)
-_SUCCESS_Y_RANGE = (-0.05, 0.05)
+# Match the graded success term (eval/cup_stacking_eval.py): blue cup within 2 cm of the
+# pink cup in x and y, and its root 8-10 cm above the pink cup's root. The shipped
+# +-5 cm / no-height check could save episodes the evaluation would count as failures.
+_SUCCESS_X_RANGE = (-0.02, 0.02)
+_SUCCESS_Y_RANGE = (-0.02, 0.02)
+_SUCCESS_Z_RANGE = (0.08, 0.10)
 
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
@@ -108,7 +116,34 @@ class CupStackingStateMachine(StateMachineBase):
     returning actions.
     """
 
-    MAX_STEPS: int = 720
+    # Phase durations in env steps (60 Hz). Round 2 lengthened the phases that failed over
+    # the wider eval range (diagnosed per phase): the IK lags at far reach (y > 6.55), so the
+    # hand was still 12-14 cm above the cup when the gripper closed; and with the cups
+    # 0.2-0.4 m apart the hand had not reached the pink cup when lowering began. A separate
+    # release phase opens the gripper before lifting, instead of opening while lifting.
+    #
+    # Round 3: fixed durations long enough for the far reach left the arm standing still for
+    # 40-60 steps before the gripper closed. A policy trained on that sees the same image for
+    # many frames and cannot tell when to close: ACT trained on round 2 hovered over the cup
+    # with the gripper open in 18 of 20 diagnostic episodes. A phase now ends as soon as the
+    # hand is within PHASE_TOL of its target (after PHASE_MIN steps), and at PHASE_STEPS at
+    # the latest; phases without a tolerance (gripper closing / opening) keep a fixed, short
+    # duration. This needs one env per state machine (generate.py --num_envs 1): the
+    # timeline is shared by all envs.
+    PHASE_STEPS: tuple[int, ...] = (  # maximum steps per phase
+        200,  # Phase 0: Move above the blue cup
+        200,  # Phase 1: Approach down to the blue cup
+        25,  # Phase 2: Close gripper to grasp (fixed)
+        120,  # Phase 3: Lift blue cup upward
+        250,  # Phase 4: Move blue cup above the pink cup
+        120,  # Phase 5: Lower onto the pink cup, gripper still closed
+        20,  # Phase 6: Open the gripper in place (fixed)
+        80,  # Phase 7: Move up and away
+    )
+    PHASE_MIN: tuple[int, ...] = (_HOVER_RAMP_STEPS, 10, 25, 10, 10, 10, 20, 10)
+    # Hand-to-target distance (m) that ends the phase; None = fixed duration.
+    PHASE_TOL: tuple[float | None, ...] = (0.015, 0.008, None, 0.03, 0.01, 0.006, None, 0.04)
+    MAX_STEPS: int = sum(PHASE_STEPS) + 100
 
     def __init__(self) -> None:
         self._step_count: int = 0
@@ -127,16 +162,10 @@ class CupStackingStateMachine(StateMachineBase):
         self._pink_retreat_target_w: torch.Tensor | None = None
         self._gripper_down_yaw_w: torch.Tensor | None = None
         self._gripper_down_yaw_offset_w: torch.Tensor | None = None
+        self._release_target_w_cache: torch.Tensor | None = None
         self._event: int = 0
-        self._events_dt = [
-            160,  # Phase 0: Move above the blue cup
-            80,  # Phase 1: Approach down to the blue cup
-            20,  # Phase 2: Close gripper to grasp
-            100,  # Phase 3: Lift blue cup upward
-            120,  # Phase 4: Move blue cup above the pink cup
-            40,  # Phase 5: Lower/place and release
-            80,  # Phase 6: Move up and away
-        ]
+        self._events_dt = list(self.PHASE_STEPS)
+        self._target_err: float = float("inf")  # max over envs of |hand - phase target|, set in get_action
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -186,6 +215,9 @@ class CupStackingStateMachine(StateMachineBase):
         done = torch.logical_and(done, blue_cup_pos[:, 0] > pink_cup_pos[:, 0] + _SUCCESS_X_RANGE[0])
         done = torch.logical_and(done, blue_cup_pos[:, 1] < pink_cup_pos[:, 1] + _SUCCESS_Y_RANGE[1])
         done = torch.logical_and(done, blue_cup_pos[:, 1] > pink_cup_pos[:, 1] + _SUCCESS_Y_RANGE[0])
+        dz = blue_cup_pos[:, 2] - pink_cup_pos[:, 2]
+        done = torch.logical_and(done, dz >= _SUCCESS_Z_RANGE[0])
+        done = torch.logical_and(done, dz <= _SUCCESS_Z_RANGE[1])
         return done
 
     def check_success(self, env) -> bool:
@@ -222,9 +254,22 @@ class CupStackingStateMachine(StateMachineBase):
         elif self._event == 4:
             target_pos_w, gripper_cmd = self._phase_move_above_pink(pink_cup_pos_w, num_envs, device)
         elif self._event == 5:
-            target_pos_w, gripper_cmd = self._phase_lower_to_release(pink_cup_pos_w, num_envs, device)
+            target_pos_w, gripper_cmd = self._phase_lower_to_release(
+                robot, blue_cup_pos_w, pink_cup_pos_w, num_envs, device
+            )
+        elif self._event == 6:
+            target_pos_w, gripper_cmd = self._phase_open_in_place(
+                robot, blue_cup_pos_w, pink_cup_pos_w, num_envs, device
+            )
         else:
             target_pos_w, gripper_cmd = self._phase_lift_away(pink_cup_pos_w, num_envs, device)
+
+        # Phase 0 ramps its target; convergence is judged against the final hover pose.
+        err_target_w = target_pos_w
+        if self._event == 0:
+            err_target_w = blue_cup_pos_w.clone()
+            err_target_w[:, 2] += _HOVER_Z_OFFSET
+        self._target_err = float(torch.linalg.norm(self._ee_pos_w(robot) - err_target_w, dim=-1).max().item())
 
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
 
@@ -232,7 +277,7 @@ class CupStackingStateMachine(StateMachineBase):
         target_pos_w = blue_cup_pos_w.clone()
         target_pos_w[:, 2] += _HOVER_Z_OFFSET
         if self._initial_ee_pos_w is not None:
-            denom = max(self._events_dt[0] - 1, 1)
+            denom = max(_HOVER_RAMP_STEPS - 1, 1)
             alpha = min(self._step_count / denom, 1.0)
             target_pos_w = (1.0 - alpha) * self._initial_ee_pos_w + alpha * target_pos_w
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
@@ -257,11 +302,30 @@ class CupStackingStateMachine(StateMachineBase):
         #target_pos_w[:, 1] += 0.01 # +y 1cm
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
-    def _phase_lower_to_release(self, pink_cup_pos_w, num_envs, device):
-        target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _RELEASE_Z_OFFSET
-        #target_pos_w[:, 1] += 0.01 # +y 1cm
+    def _release_target_w(self, robot, blue_cup_pos_w, pink_cup_pos_w) -> torch.Tensor:
+        """Hand target that leaves the held blue cup _RELEASE_CUP_DZ above the pink cup.
+
+        The shipped target put the hand _RELEASE_Z_OFFSET (9 cm) above the pink cup, but the
+        hand holds the cup 7-9 cm above the cup's root, so the stack touched first and the
+        hand kept pressing down; over a longer lowering phase the cup slid ~2-3 cm in +y and
+        tipped over when released. The grasp offset is measured once, when lowering starts.
+        """
+        if self._release_target_w_cache is None:
+            grasp_dz = self._ee_pos_w(robot)[:, 2] - blue_cup_pos_w[:, 2]
+            target = pink_cup_pos_w.clone()
+            target[:, 2] += _RELEASE_CUP_DZ + grasp_dz
+            self._release_target_w_cache = target
+        target = self._release_target_w_cache.clone()
+        target[:, :2] = pink_cup_pos_w[:, :2]
+        return target
+
+    def _phase_lower_to_release(self, robot, blue_cup_pos_w, pink_cup_pos_w, num_envs, device):
+        target_pos_w = self._release_target_w(robot, blue_cup_pos_w, pink_cup_pos_w)
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
+
+    def _phase_open_in_place(self, robot, blue_cup_pos_w, pink_cup_pos_w, num_envs, device):
+        target_pos_w = self._release_target_w(robot, blue_cup_pos_w, pink_cup_pos_w)
+        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def _phase_lift_away(self, pink_cup_pos_w, num_envs, device):
         target_pos_w = pink_cup_pos_w.clone()
@@ -274,11 +338,18 @@ class CupStackingStateMachine(StateMachineBase):
             return
 
         self._step_count += 1
-        if self._step_count < self._events_dt[self._event]:
+        k = self._event
+        tol = self.PHASE_TOL[k]
+        reached = (
+            tol is not None and self._step_count >= self.PHASE_MIN[k] and self._target_err < tol
+        )
+        fixed_done = tol is None and self._step_count >= self.PHASE_MIN[k]
+        if not (reached or fixed_done or self._step_count >= self._events_dt[k]):
             return
 
         self._event += 1
         self._step_count = 0
+        self._target_err = float("inf")
         if self._event >= len(self._events_dt):
             self._episode_done = True
 
@@ -287,6 +358,7 @@ class CupStackingStateMachine(StateMachineBase):
         self._step_count = 0
         self._episode_done = False
         self._event = 0
+        self._target_err = float("inf")
         self._initial_ee_pos_w = None
         self._home_start_pos = None
         self._blue_lift_target_w = None
@@ -295,6 +367,7 @@ class CupStackingStateMachine(StateMachineBase):
         self._pink_retreat_target_w = None
         self._gripper_down_yaw_w = None
         self._gripper_down_yaw_offset_w = None
+        self._release_target_w_cache = None
 
     # ------------------------------------------------------------------
     def _ee_pos_w(self, robot) -> torch.Tensor:
