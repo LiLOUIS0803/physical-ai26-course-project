@@ -30,8 +30,17 @@ python scripts/rollout.py --task=eval/cup_stacking_eval.py --policy_type=lerobot
 Expected: `Final success rate: 1.000 [50/50]`. We got 50/50 on seeds 1, 2, 3, 4, 5, 6, 7 and 42.
 Simulation is not bit-exact across GPUs and drivers, so one or two episodes may differ.
 
-To run the re-plan-every-20-steps mode, copy `outputs/hf/act_r4/h20/config.json` over
-`outputs/hf/act_r4/config.json` (we got 49, 50 and 48 of 50 on seeds 1, 2 and 42).
+To run the re-plan-every-20-steps mode, make a second folder with the h20 config, so the download
+keeps its temporal-ensembling config (we got 49, 50 and 48 of 50 on seeds 1, 2 and 42):
+
+```bash
+cp -r outputs/hf/act_r4 outputs/hf/act_r4_h20
+cp outputs/hf/act_r4/h20/config.json outputs/hf/act_r4_h20/config.json
+# then run the command above with --policy_checkpoint_path=outputs/hf/act_r4_h20
+```
+
+`--policy_action_horizon` cannot switch modes: `rollout.py` refuses any value but 1 for a
+temporal-ensembling config.
 
 Summarise every run in `outputs/rollout/` (add `--checkpoint act_r4` to filter):
 
