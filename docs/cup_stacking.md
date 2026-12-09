@@ -42,6 +42,21 @@ cp outputs/hf/act_r4/h20/config.json outputs/hf/act_r4_h20/config.json
 `--policy_action_horizon` cannot switch modes: `rollout.py` refuses any value but 1 for a
 temporal-ensembling config.
 
+### About temporal ensembling (TE)
+
+The downloaded checkpoint runs with TE by default; the official command needs no extra flag.
+
+- **What it is.** A built-in option of LeRobot's ACT, set in the checkpoint's `config.json`
+  (`n_action_steps=1`, `temporal_ensemble_coeff=0.01`). The policy predicts a chunk at every step and
+  executes a weighted average of all predictions for the current step. No code is changed.
+- **Why it is allowed.** The spec (p. 2) lets groups modify "rollout parameters", and `rollout.py` uses the
+  values stored in the checkpoint (p. 16). Inputs (two cameras, 9-D state) and output (8-D action) are those
+  of the rollout contract (section 5.7), and `rollout.py` itself handles TE configs.
+- **Do not pass `--policy_action_horizon`.** With a TE config it accepts only 1; any other value (e.g. 20)
+  makes `rollout.py` stop with an error before the first episode.
+- **Open question.** The leaderboard submission procedure is not announced yet. If graders pass
+  `--policy_action_horizon`, submit the h20 config instead (147/150 on seeds 1, 2 and 42).
+
 Summarise every run in `outputs/rollout/` (add `--checkpoint act_r4` to filter):
 
 ```bash
