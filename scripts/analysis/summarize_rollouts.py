@@ -2,7 +2,12 @@
 
     python scripts/analysis/summarize_rollouts.py [--task Public-CupStacking-Eval-v0] [--checkpoint act_r4] [files...]
 
-Prints file, task, checkpoint, seed, successes/episodes and the Wilson 95% interval, oldest first.
+Prints file, task, checkpoint, seed, successes/episodes and the Wilson 95% interval, oldest first,
+then one total per (task, checkpoint) pair that has more than one file. Runs of different tasks or
+checkpoints are never added together.
+
+--checkpoint matches whole path components: "act_r4" matches outputs/hf/act_r4 and
+outputs/train/act_r4/submit_te, but not outputs/hf/act_r4_h20.
 """
 
 import argparse
@@ -29,28 +34,44 @@ def load(path: str) -> tuple[dict, list[dict]]:
     return header, episodes
 
 
+def parts(path: str) -> list[str]:
+    return [p for p in path.replace("\\", "/").split("/") if p and p != "."]
+
+
+def checkpoint_matches(pattern: str, checkpoint: str) -> bool:
+    """True if the components of pattern appear consecutively in checkpoint's path."""
+    want, have = parts(pattern), parts(checkpoint)
+    if not want:
+        return True
+    return any(have[i:i + len(want)] == want for i in range(len(have) - len(want) + 1))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="*")
     ap.add_argument("--task", default="", help="substring of the task id")
-    ap.add_argument("--checkpoint", default="", help="substring of the checkpoint path")
+    ap.add_argument("--checkpoint", default="", help="path components of the checkpoint, e.g. act_r4 or act_r4/submit_te")
     args = ap.parse_args()
     files = args.files or sorted(glob.glob("outputs/rollout/*.jsonl"), key=os.path.getmtime)
-    total_k = total_n = 0
+    groups: dict[tuple[str, str], list[int]] = {}
     for f in files:
         h, eps = load(f)
-        if not eps or args.task not in h.get("task", "") or args.checkpoint not in h.get("checkpoint", ""):
+        if not eps or args.task not in h.get("task", "") or not checkpoint_matches(args.checkpoint, h.get("checkpoint", "")):
             continue
         k = sum(e["status"] == "succeeded" for e in eps)
         lo, hi = wilson(k, len(eps))
-        total_k += k
-        total_n += len(eps)
+        g = groups.setdefault((h.get("task", ""), h.get("checkpoint", "")), [0, 0, 0])
+        g[0] += k
+        g[1] += len(eps)
+        g[2] += 1
         ck = h.get("checkpoint", "").replace("outputs/train/", "")
         print(f"{os.path.basename(f)}  {h.get('task', ''):32s} {ck:28s} seed {h.get('seed', '?'):>3}  "
               f"{k:>3}/{len(eps):<3}  95% CI {lo * 100:3.0f}-{hi * 100:3.0f}%")
-    if total_n:
-        lo, hi = wilson(total_k, total_n)
-        print(f"total {total_k}/{total_n}  95% CI {lo * 100:.1f}-{hi * 100:.1f}%")
+    for (task, ckpt), (k, n, nfiles) in groups.items():
+        if nfiles > 1:
+            lo, hi = wilson(k, n)
+            ck = ckpt.replace("outputs/train/", "")
+            print(f"total {task} {ck}: {k}/{n} over {nfiles} runs  95% CI {lo * 100:.1f}-{hi * 100:.1f}%")
 
 
 if __name__ == "__main__":

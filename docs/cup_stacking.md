@@ -14,14 +14,29 @@ The submission checkpoint is **act_r4 with temporal ensembling**, on Hugging Fac
 | Our rollout logs (one jsonl per run) | `results/rollout/` |
 | State-machine reach probe (±20 cm) | `results/reach/` |
 
-Everything needs an NVIDIA GPU that runs Isaac Sim 5.1 (we used an RTX 4090; 8 GB cards are too small).
-Install as in the course README, then run all commands from the repository root.
+## 0. Setup
 
-## 1. Verify the headline number (about 15 minutes per seed)
+- **GPU.** An NVIDIA GPU that runs Isaac Sim 5.1. We used an RTX 4090 (24 GB); a reviewer ran
+  steps 1 and 2 on an RTX 5080 (16 GB). We have not measured peak GPU memory, so we cannot say
+  whether smaller cards work.
+- **uv.** Both install scripts need [uv](https://docs.astral.sh/uv/); install it first.
+- **Environments.** Sections 1 and 2 need only the simulator environment: `make install-sim`
+  creates `.venv-sim`. The general environment `.venv` (`make install-gen`) is used only in step 3
+  (dataset merge, coverage check, training). `make install-gen` stops if `ffmpeg` is missing
+  (`sudo apt install ffmpeg`); skip both if you only verify.
+- **Shell.** Run the commands in bash from the repository root. We have not tested
+  `scripts/sim_env.sh` under zsh.
+- **Analysis scripts.** `reach_bands.py` needs numpy, so run it inside `.venv-sim`.
+  `summarize_rollouts.py` and `stress_bands.py` use only the standard library and run in any python3.
+
+## 1. Verify the headline number (about 15 minutes per seed on an RTX 4090, 20 on an RTX 5080)
+
+Activate the environment first: `.venv-sim` provides a working `hf`, and a system-wide one may be
+missing or broken.
 
 ```bash
-hf download LunLi/act_cup_stacking_r4 --local-dir outputs/hf/act_r4
 source scripts/sim_env.sh
+hf download LunLi/act_cup_stacking_r4 --local-dir outputs/hf/act_r4
 python scripts/rollout.py --task=eval/cup_stacking_eval.py --policy_type=lerobot-act \
   --policy_checkpoint_path=outputs/hf/act_r4 --device=cuda --enable_cameras --headless \
   --eval_rounds=50 --seed=42
@@ -57,11 +72,21 @@ The downloaded checkpoint runs with TE by default; the official command needs no
 - **Open question.** The leaderboard submission procedure is not announced yet. If graders pass
   `--policy_action_horizon`, submit the h20 config instead (147/150 on seeds 1, 2 and 42).
 
-Summarise every run in `outputs/rollout/` (add `--checkpoint act_r4` to filter):
+Summarise every run in `outputs/rollout/`, one line per run:
 
 ```bash
-python scripts/analysis/summarize_rollouts.py
+python scripts/analysis/summarize_rollouts.py                         # all runs
+python scripts/analysis/summarize_rollouts.py --checkpoint act_r4     # outputs/hf/act_r4 only
+python scripts/analysis/summarize_rollouts.py --checkpoint act_r4_h20 # the h20 folder only
+python scripts/analysis/summarize_rollouts.py results/rollout/*.jsonl # our logs
 ```
+
+`--checkpoint` matches whole path components, so `act_r4` does not pick up `act_r4_h20`. After the
+per-run lines the script prints one total per task and checkpoint; runs of different tasks or
+checkpoints are never added together. A total still assumes the runs used the same rollout
+settings, so read the per-run lines first. Our logs in `results/rollout/` give 400/400 for act_r4 TE
+(seeds 1 to 7 and 42) and 147/150 for act_r4 h20; short and interrupted runs are kept apart in
+`results/rollout/short/`.
 
 ## 2. Stress tests: inside and beyond the data's coverage
 
@@ -73,22 +98,35 @@ The three files in `eval/` copy `eval/cup_stacking_eval.py` and change only the 
 | `cup_stacking_stress_pos20.py` | cups ±20 cm, run 100 episodes | 40/100 |
 | `cup_stacking_stress_light.py` | intensity 1000–11000, 2000–8000 K | 50/50 |
 
+A failed episode runs to the 20 s limit, so tests with many failures are slow: pos20 took about
+65 minutes on an RTX 5080.
+
 ```bash
+source scripts/sim_env.sh
 python scripts/rollout.py --task=eval/cup_stacking_stress_pos20.py --policy_type=lerobot-act \
   --policy_checkpoint_path=outputs/hf/act_r4 --device=cuda --enable_cameras --headless \
   --eval_rounds=100 --seed=42
-python scripts/analysis/stress_bands.py outputs/rollout/<the new file>.jsonl
+python scripts/analysis/stress_bands.py $(ls -t outputs/rollout/*.jsonl | head -1)   # newest log
 ```
 
 `stress_bands.py` groups episodes by the larger cup offset and lists every failure.
 
-The scripted expert's ceiling over the same ±20 cm range (no recording, about 40 minutes):
+The scripted expert's ceiling over the same ±20 cm range (no recording; about 40 minutes on an
+RTX 4090, 85 on an RTX 5080):
 
 ```bash
+source scripts/sim_env.sh   # reach_bands.py needs numpy from .venv-sim
 CS_RANGE=0.20 SM_LOG=reach.csv python scripts/datagen/generate.py --task HCIS-CupStacking-SingleArm-v0 \
   --num_envs 1 --num_demos 200 --device cuda --enable_cameras --headless --seed 51
 python scripts/analysis/reach_bands.py reach.csv
 ```
+
+Expected: our run (`results/reach/state_machine_cs_range_0.20_seed51.csv`) succeeded in 186 of 200
+episodes; a reviewer got 175/200 on an RTX 5080. The state machine varies more across machines than
+the policy does: its phases end when the hand converges, so small differences in the physics change
+the timing of every later phase. Expect a gap of around ten episodes here, not one or two. Compare the
+shape across offset bands rather than the total: ours succeeded in all 21 episodes up to 12 cm
+and in 165 of 179 beyond (92%).
 
 ## 3. Rebuild the data and the checkpoint from scratch (about a day on one RTX 4090)
 
