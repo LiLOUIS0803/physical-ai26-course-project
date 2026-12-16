@@ -31,6 +31,12 @@ KITCHEN_OBJECTS_ROOT = ASSETS_ROOT / "scenes" / "kitchen" / "objects"
 _CS_RANGE = float(os.environ.get("CS_RANGE", "0.12"))  # cup x/y half range, m (see pose_ranges below)
 
 
+def _cs_span(var: str) -> tuple[float, float]:
+    """Range "lo,hi" in m from env var `var`; unset gives (-CS_RANGE, CS_RANGE)."""
+    lo, hi = (float(v) for v in os.environ.get(var, f"{-_CS_RANGE},{_CS_RANGE}").split(","))
+    return lo, hi
+
+
 @configclass
 class CupStackingSceneCfg(SingleArmFrankaTaskSceneCfg):
     """Scene configuration for the custom task."""
@@ -161,23 +167,13 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
                 # Round 2: the eval range is +-0.10 m for both cups; cover it with a 2 cm margin
                 # because the private leaderboard configuration is not published.
                 # Reach-limit probe: CS_RANGE=<half width, m> widens both cups' x/y range (default 0.12).
+                # Targeted collection: CS_BLUE_X, CS_BLUE_Y, CS_PINK_X, CS_PINK_Y="lo,hi" (m) set one cup's
+                # x or y range (round 4: CS_PINK_X=0.05,0.12; round 6: one far side per batch); unset keeps
+                # the full range.
                 randomize_objects_apart(
                     pose_ranges={
-                        "blue_cup": {
-                            "x": (-_CS_RANGE, _CS_RANGE),
-                            "y": (-_CS_RANGE, _CS_RANGE),
-                            "z": (0.0, 0.0),
-                        },
-                        "pink_cup": {
-                            # Round 4 (targeted collection): CS_PINK_X="lo,hi" narrows the pink cup's x range;
-                            # unset keeps the full range.
-                            "x": tuple(
-                                float(v)
-                                for v in os.environ.get("CS_PINK_X", f"{-_CS_RANGE},{_CS_RANGE}").split(",")
-                            ),
-                            "y": (-_CS_RANGE, _CS_RANGE),
-                            "z": (0.0, 0.0),
-                        },
+                        "blue_cup": {"x": _cs_span("CS_BLUE_X"), "y": _cs_span("CS_BLUE_Y"), "z": (0.0, 0.0)},
+                        "pink_cup": {"x": _cs_span("CS_PINK_X"), "y": _cs_span("CS_PINK_Y"), "z": (0.0, 0.0)},
                     },
                     min_distance=0.11,
                 ),
